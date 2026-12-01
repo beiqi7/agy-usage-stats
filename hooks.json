@@ -1,0 +1,22 @@
+{
+  "usage-stats-instant": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_pre_invocation.py",
+        "timeout": 15
+      }
+    ]
+  },
+  "usage-stats-archive": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_archive.py",
+        "timeout": 10
+      }
+    ]
+  }
+}
