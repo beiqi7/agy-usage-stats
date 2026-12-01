@@ -2,13 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "usage-stats",
   "displayName": "Usage Stats",
-  "version": "1.1.0",
-  "description": "Zero-token instant token, TPS/TTFT latency, model, quota-window (5h/7d), session, tool, and daily usage analytics with persistent SQLite archival.",
+  "version": "1.2.0",
+  "description": "Zero-token instant token, quota-window, API-cost, TPS/TTFT latency, model, session, tool, and configurable live statusLine analytics with persistent SQLite archival.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/usage-stats:usage-stats",
-    "/usage-stats:usage-stats tps",
-    "/usage-stats:usage-stats 5h"
+    "/usage-stats:usage-stats win",
+    "/usage-stats:usage-stats bar"
   ],
   "author": {
     "name": "beiqi7",

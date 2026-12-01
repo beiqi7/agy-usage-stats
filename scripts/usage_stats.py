@@ -26,6 +26,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import common  # noqa: E402
+
 # Known exact model ID -> (display_name, quota_group)
 MODEL_CATALOG: Dict[str, Tuple[str, str]] = {
     "gemini-4-neon-xhigh": ("Gemini 4 Neon (XHigh)", "Gemini Pro"),
@@ -829,6 +835,7 @@ def make_empty_bucket() -> Dict[str, Any]:
         "output_tokens": 0,
         "thinking_tokens": 0,
         "response_tokens": 0,
+        "cost_usd": 0.0,
         "tool_calls": 0,
         "compactions": 0,
         "errors": 0,
@@ -869,6 +876,13 @@ def add_step_to_bucket(bucket: Dict[str, Any], row: Dict[str, Any]) -> None:
         bucket["output_tokens"] += out_tok
         bucket["thinking_tokens"] += row.get("thinking_tokens", 0)
         bucket["response_tokens"] += row.get("response_tokens", 0)
+        bucket["cost_usd"] += common.step_cost_usd(
+            str(row.get("model") or ""),
+            in_tok,
+            cache_tok,
+            out_tok,
+            float(row.get("created_ts") or 0.0),
+        )
         ctx = in_tok + cache_tok
         if ctx > bucket["peak_context"]:
             bucket["peak_context"] = ctx
@@ -920,6 +934,7 @@ def finalize_bucket(b: Dict[str, Any]) -> Dict[str, Any]:
     p95_ttft_s = round(_percentile(ttfts, 95.0) / 1000.0, 2) if ttfts else None
 
     out = {k: v for k, v in b.items() if not k.startswith("_")}
+    out["cost_usd"] = round(float(b.get("cost_usd") or 0.0), 4)
     out["prompt_total_tokens"] = prompt_total
     out["uncached_tokens"] = uncached_total
     out["total_tokens"] = grand_total
@@ -941,9 +956,11 @@ def resolve_range_bounds(
     since_str: Optional[str],
     until_str: Optional[str],
     now_utc: datetime,
+    quota_windows: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[float], Optional[float], str]:
     tz = local_tz()
     now_local = now_utc.astimezone(tz)
+    now_ts = now_utc.timestamp()
 
     if since_str or until_str:
         start_ts: Optional[float] = None
@@ -955,6 +972,22 @@ def resolve_range_bounds(
         label = f"{since_str or '...'} .. {until_str or 'now'}"
         return (start_ts, end_ts, label)
 
+    qw = quota_windows if quota_windows is not None else common.resolve_quota_windows(now_ts=now_ts)
+
+    if range_name == "win":
+        st, aligned = common.compute_window_start_ts("win", now_ts, qw)
+        if aligned and st is not None and isinstance(qw.get("win"), dict):
+            s_loc = datetime.fromtimestamp(st, tz=timezone.utc).astimezone(tz)
+            r_loc = datetime.fromtimestamp(float(qw["win"]["reset_ts"]), tz=timezone.utc).astimezone(tz)
+            return (st, None, f"Quota 5h Window ({s_loc.strftime('%H:%M')} -> {r_loc.strftime('%H:%M')})")
+        return ((now_utc - timedelta(hours=5)).timestamp(), None, "Last 5 Hours (5h, no quota snapshot)")
+    if range_name == "win7d":
+        st, aligned = common.compute_window_start_ts("win7d", now_ts, qw)
+        if aligned and st is not None and isinstance(qw.get("win7d"), dict):
+            s_loc = datetime.fromtimestamp(st, tz=timezone.utc).astimezone(tz)
+            r_loc = datetime.fromtimestamp(float(qw["win7d"]["reset_ts"]), tz=timezone.utc).astimezone(tz)
+            return (st, None, f"Quota Weekly Window ({s_loc.strftime('%m-%d %H:%M')} -> {r_loc.strftime('%m-%d %H:%M')})")
+        return ((now_utc - timedelta(days=7)).timestamp(), None, "Last 7 Days (7d, no quota snapshot)")
     if range_name == "5h":
         return ((now_utc - timedelta(hours=5)).timestamp(), None, "Last 5 Hours (5h)")
     if range_name == "24h":
@@ -1090,17 +1123,65 @@ def compute_report(
     now_utc = now_utc or datetime.now(timezone.utc)
     tz = local_tz()
     now_local = now_utc.astimezone(tz)
+    now_ts = now_utc.timestamp()
 
-    # 1. Rolling windows summary
+    # 0. Official Quota snapshot status & aligned window boundaries
+    qw = common.resolve_quota_windows(now_ts=now_ts)
+    quota_status: Optional[Dict[str, Any]] = None
+    if qw.get("win") or qw.get("win7d"):
+        qs_buckets: List[Dict[str, Any]] = []
+        for kind, name_zh, name_en in (("win", "5h 窗口", "5h Window"), ("win7d", "周窗口", "Weekly")):
+            binfo = qw.get(kind)
+            if not isinstance(binfo, dict):
+                continue
+            s_loc = datetime.fromtimestamp(float(binfo["start_ts"]), tz=timezone.utc).astimezone(tz)
+            r_loc = datetime.fromtimestamp(float(binfo["reset_ts"]), tz=timezone.utc).astimezone(tz)
+            frac = binfo.get("remaining_fraction")
+            qs_buckets.append(
+                {
+                    "kind": kind,
+                    "id": binfo["id"],
+                    "name_zh": name_zh,
+                    "name_en": name_en,
+                    "remaining_pct": round(float(frac) * 100.0, 2) if frac is not None else None,
+                    "start_local": s_loc.strftime("%H:%M") if kind == "win" else s_loc.strftime("%m-%d %H:%M"),
+                    "reset_local": r_loc.strftime("%H:%M") if kind == "win" else r_loc.strftime("%m-%d %H:%M"),
+                    "reset_in": common.fmt_duration_short(binfo.get("reset_in_seconds")),
+                }
+            )
+        if qs_buckets:
+            quota_status = {
+                "plan_tier": qw.get("plan_tier") or "",
+                "updated_at": qw.get("updated_at") or "",
+                "buckets": qs_buckets,
+            }
+
+    # 1. Quota-aligned & rolling windows summary
     today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    window_defs = [
-        ("5h", "最近 5 小时 (5h)", "Last 5h", (now_utc - timedelta(hours=5)).timestamp()),
-        ("today", f"今日 ({now_local.strftime('%m-%d')})", f"Today ({now_local.strftime('%m-%d')})", today_start),
-        ("24h", "最近 24 小时 (24h)", "Last 24h", (now_utc - timedelta(hours=24)).timestamp()),
-        ("7d", "最近 7 天 (7d)", "Last 7d", (now_utc - timedelta(days=7)).timestamp()),
-        ("30d", "最近 30 天 (30d)", "Last 30d", (now_utc - timedelta(days=30)).timestamp()),
-        ("all", "累计全部 (All)", "All Time", None),
-    ]
+    window_defs: List[Tuple[str, str, str, Optional[float]]] = []
+    if isinstance(qw.get("win"), dict):
+        s_loc = datetime.fromtimestamp(float(qw["win"]["start_ts"]), tz=timezone.utc).astimezone(tz)
+        hhmm = s_loc.strftime("%H:%M")
+        window_defs.append(("win", f"当前5h窗口 ({hhmm}~)", f"Win 5h ({hhmm}~)", float(qw["win"]["start_ts"])))
+    window_defs.extend(
+        [
+            ("5h", "最近 5 小时 (5h)", "Last 5h", (now_utc - timedelta(hours=5)).timestamp()),
+            ("today", f"今日 ({now_local.strftime('%m-%d')})", f"Today ({now_local.strftime('%m-%d')})", today_start),
+            ("24h", "最近 24 小时 (24h)", "Last 24h", (now_utc - timedelta(hours=24)).timestamp()),
+        ]
+    )
+    if isinstance(qw.get("win7d"), dict):
+        s_loc = datetime.fromtimestamp(float(qw["win7d"]["start_ts"]), tz=timezone.utc).astimezone(tz)
+        mmdd = s_loc.strftime("%m-%d")
+        window_defs.append(("win7d", f"当前周窗口 ({mmdd}~)", f"Win 7d ({mmdd}~)", float(qw["win7d"]["start_ts"])))
+    window_defs.extend(
+        [
+            ("7d", "最近 7 天 (7d)", "Last 7d", (now_utc - timedelta(days=7)).timestamp()),
+            ("30d", "最近 30 天 (30d)", "Last 30d", (now_utc - timedelta(days=30)).timestamp()),
+            ("all", "累计全部 (All)", "All Time", None),
+        ]
+    )
+
     windows: List[Dict[str, Any]] = []
     for wkey, wlabel_zh, wlabel_en, start_ts in window_defs:
         b = make_empty_bucket()
@@ -1118,7 +1199,7 @@ def compute_report(
         windows.append(fb)
 
     # 2. Filter rows to requested range
-    start_ts, end_ts, range_label = resolve_range_bounds(range_name, since_str, until_str, now_utc)
+    start_ts, end_ts, range_label = resolve_range_bounds(range_name, since_str, until_str, now_utc, quota_windows=qw)
     rows = [
         r
         for r in all_rows
@@ -1258,8 +1339,16 @@ def compute_report(
         g["share_total_pct"] = round(g["total_tokens"] / tot_all * 100.0, 1)
         g["share_uncached_pct"] = round(g["uncached_tokens"] / unc_all * 100.0, 1)
 
-    daily_list = [finalize_bucket(v) for _, v in sorted(by_day.items())]
-    hourly_list = [finalize_bucket(v) for _, v in sorted(by_hour.items())]
+    daily_list = [
+        finalize_bucket(v)
+        for _, v in sorted(by_day.items())
+        if v["calls"] > 0 or (v["input_tokens"] + v["cache_read_tokens"] + v["output_tokens"]) > 0
+    ]
+    hourly_list = [
+        finalize_bucket(v)
+        for _, v in sorted(by_hour.items())
+        if v["calls"] > 0 or (v["input_tokens"] + v["cache_read_tokens"] + v["output_tokens"]) > 0
+    ]
 
     sessions_list: List[Dict[str, Any]] = []
     for v in by_session.values():
@@ -1341,6 +1430,7 @@ def compute_report(
         "generated_at": now_local.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "range": range_name,
         "range_label": range_label,
+        "quota_status": quota_status,
         "windows": windows,
         "summary": summary,
         "quota_groups": groups_list,
@@ -1408,6 +1498,16 @@ def render_markdown(report: Dict[str, Any], view: str, exact: bool = False, lang
         f"> {'统计范围' if zh else 'Range'}: **{report['range_label']}** · "
         f"{'生成时间' if zh else 'Generated'}: `{report['generated_at']}`"
     )
+    qs = report.get("quota_status")
+    if isinstance(qs, dict) and qs.get("buckets"):
+        q_parts: List[str] = []
+        for qb in qs["buckets"]:
+            nm = qb["name_zh"] if zh else qb["name_en"]
+            pct_s = f"{qb['remaining_pct']:.2f}%" if qb["remaining_pct"] is not None else "—"
+            rst_s = f", {'剩' if zh else 'resets in'} {qb['reset_in']}" if qb.get("reset_in") else ""
+            q_parts.append(f"{nm} **{pct_s}** (`{qb['start_local']}→{qb['reset_local']}`{rst_s})")
+        tier = f" [{qs['plan_tier']}]" if qs.get("plan_tier") else ""
+        lines.append(f"> {'官方额度快照' if zh else 'Quota Snapshot'}{tier}: " + " · ".join(q_parts))
     lines.append("")
 
     show_windows = view in ("overview", "all")
@@ -1416,7 +1516,7 @@ def render_markdown(report: Dict[str, Any], view: str, exact: bool = False, lang
     show_tps = view in ("overview", "tps", "all")
     show_tps_timeline = view in ("tps", "all")
     show_daily = view in ("overview", "daily", "all")
-    show_hourly = view in ("hourly", "all") or (view == "overview" and report["range"] in ("5h", "24h", "today"))
+    show_hourly = view in ("hourly", "all") or (view == "overview" and report["range"] in ("win", "5h", "24h", "today"))
     show_sessions = view in ("overview", "sessions", "all")
     show_tools = view in ("overview", "tools", "all")
     show_current = view in ("current", "all") or (view == "overview" and report["current_session"] is not None)
@@ -1424,14 +1524,14 @@ def render_markdown(report: Dict[str, Any], view: str, exact: bool = False, lang
 
     if show_windows:
         lines.append(
-            "### 1. 滚动时间窗口总览（对应 `/usage` 5h / 7d 额度窗口）"
+            "### 1. 额度周期与滚动时间窗口总览"
             if zh
-            else "### 1. Rolling Windows Overview (mirrors `/usage` 5h / 7d)"
+            else "### 1. Quota & Rolling Windows Overview"
         )
         if zh:
-            lines.append("| 时间窗口 | 会话 | 调用 | 新增输入 | 缓存读取 | 输出 | 非缓存合计 | 总计(含缓存) | 缓存命中 | 生成 TPS | 平均 TTFT | 工具 |")
+            lines.append("| 时间窗口 | 会话 | 调用 | 新增输入 | 缓存读取 | 输出 | 非缓存合计 | 总计(含缓存) | 缓存命中 | API 折算 | 生成 TPS | 平均 TTFT |")
         else:
-            lines.append("| Window | Sess | Calls | New In | Cache Read | Output | Uncached | Total | Cache Hit | Decode TPS | Avg TTFT | Tools |")
+            lines.append("| Window | Sess | Calls | New In | Cache Read | Output | Uncached | Total | Cache Hit | ~Cost | Decode TPS | Avg TTFT |")
         lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for w in report["windows"]:
             lbl = w["label_zh"] if zh else w["label_en"]
@@ -1440,44 +1540,44 @@ def render_markdown(report: Dict[str, Any], view: str, exact: bool = False, lang
                 f"{fmt_num(w['input_tokens'], exact)} | {fmt_num(w['cache_read_tokens'], exact)} | "
                 f"{fmt_num(w['output_tokens'], exact)} | **{fmt_num(w['uncached_tokens'], exact)}** | "
                 f"{fmt_num(w['total_tokens'], exact)} | {w['cache_hit_pct']:.1f}% | "
-                f"{fmt_tps(w['decode_tps'])} | {fmt_sec(w['avg_ttft_s'])} | {w['tool_calls']} |"
+                f"~{common.fmt_usd(w['cost_usd'])} | {fmt_tps(w['decode_tps'])} | {fmt_sec(w['avg_ttft_s'])} |"
             )
         lines.append("")
         if zh:
             lines.append(
-                f"> 说明：**非缓存合计** = 新增输入 + 输出；**生成 TPS** = 有效流式输出 token/s（已过滤服务端缓冲瞬时突刺）；"
-                f"**TTFT** = 首字延迟；当前范围峰值上下文 = **{fmt_num(s['peak_context'], exact)}** tokens。"
+                f"> 说明：**当前5h/周窗口** 严格按 `/usage` 官方重置时间反推起止；**非缓存合计** = 新增输入 + 输出；"
+                f"**API 折算** = 按公开 API 单价估算的等值美元；当前范围峰值上下文 = **{fmt_num(s['peak_context'], exact)}** tokens。"
             )
         else:
             lines.append(
-                f"> Note: **Uncached** = New Input + Output; **Decode TPS** = weighted streaming output tok/s (buffered flushes excluded); "
-                f"**TTFT** = Time To First Token; peak single-step context = **{fmt_num(s['peak_context'], exact)}** tokens."
+                f"> Note: **Win 5h / Win 7d** align strictly to `/usage` reset cycles; **Uncached** = New Input + Output; "
+                f"**~Cost** = API-equivalent USD estimate; peak single-step context = **{fmt_num(s['peak_context'], exact)}** tokens."
             )
         lines.append("")
 
     if show_groups and report["quota_groups"]:
         lines.append("### 2. 按模型额度分组统计" if zh else "### 2. Breakdown by Quota Group")
         if zh:
-            lines.append("| 额度分组 | 调用 | 新增输入 | 缓存读取 | 输出 | 非缓存合计 | 总计(含缓存) | 缓存命中 | 生成 TPS | 占比 |")
+            lines.append("| 额度分组 | 调用 | 新增输入 | 缓存读取 | 输出 | 非缓存合计 | 总计(含缓存) | 缓存命中 | API 折算 | 生成 TPS | 占比 |")
         else:
-            lines.append("| Quota Group | Calls | New In | Cache Read | Output | Uncached | Total | Cache Hit | Decode TPS | Share |")
-        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+            lines.append("| Quota Group | Calls | New In | Cache Read | Output | Uncached | Total | Cache Hit | ~Cost | Decode TPS | Share |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
         for g in report["quota_groups"]:
             bar = make_bar(g["share_total_pct"], 10)
             lines.append(
                 f"| **{esc_md(g['quota_group'])}** | {g['calls']} | {fmt_num(g['input_tokens'], exact)} | "
                 f"{fmt_num(g['cache_read_tokens'], exact)} | {fmt_num(g['output_tokens'], exact)} | "
                 f"**{fmt_num(g['uncached_tokens'], exact)}** | {fmt_num(g['total_tokens'], exact)} | "
-                f"{g['cache_hit_pct']:.1f}% | {fmt_tps(g['decode_tps'])} | `{bar}` {g['share_total_pct']:.1f}% |"
+                f"{g['cache_hit_pct']:.1f}% | ~{common.fmt_usd(g['cost_usd'])} | {fmt_tps(g['decode_tps'])} | `{bar}` {g['share_total_pct']:.1f}% |"
             )
         lines.append("")
 
     if show_models and report["models"]:
         lines.append("### 3. 按具体模型明细" if zh else "### 3. Breakdown by Model")
         if zh:
-            lines.append("| 模型 | 分组 | 调用 | 新增输入 | 缓存读取 | 输出 | 非缓存合计 | 总计(含缓存) | 缓存命中 | 峰值上下文 | 生成 TPS | P50 TTFT | 占比 |")
+            lines.append("| 模型 | 分组 | 调用 | 新增输入 | 缓存读取 | 输出 | 非缓存合计 | 总计(含缓存) | 缓存命中 | API 折算 | 生成 TPS | P50 TTFT | 占比 |")
         else:
-            lines.append("| Model | Group | Calls | New In | Cache Read | Output | Uncached | Total | Cache Hit | Peak Ctx | Decode TPS | P50 TTFT | Share |")
+            lines.append("| Model | Group | Calls | New In | Cache Read | Output | Uncached | Total | Cache Hit | ~Cost | Decode TPS | P50 TTFT | Share |")
         lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
         for m in report["models"]:
             bar = make_bar(m["share_total_pct"], 8)
@@ -1486,7 +1586,7 @@ def render_markdown(report: Dict[str, Any], view: str, exact: bool = False, lang
                 f"{fmt_num(m['input_tokens'], exact)} | {fmt_num(m['cache_read_tokens'], exact)} | "
                 f"{fmt_num(m['output_tokens'], exact)} | **{fmt_num(m['uncached_tokens'], exact)}** | "
                 f"{fmt_num(m['total_tokens'], exact)} | {m['cache_hit_pct']:.1f}% | "
-                f"{fmt_num(m['peak_context'], exact)} | {fmt_tps(m['decode_tps'])} | {fmt_sec(m['p50_ttft_s'])} | `{bar}` {m['share_total_pct']:.1f}% |"
+                f"~{common.fmt_usd(m['cost_usd'])} | {fmt_tps(m['decode_tps'])} | {fmt_sec(m['p50_ttft_s'])} | `{bar}` {m['share_total_pct']:.1f}% |"
             )
         lines.append("")
 
@@ -1692,20 +1792,29 @@ def render_tui(report: Dict[str, Any], view: str, exact: bool = False, lang: str
     out: List[str] = []
     out.append(f"{BOLD}{CYAN}=== Antigravity Usage & TPS Monitor ({report['range_label']}) ==={RESET}")
     out.append(f"{DIM}Generated: {report['generated_at']}{RESET}")
+    qs = report.get("quota_status")
+    if isinstance(qs, dict) and qs.get("buckets"):
+        q_parts: List[str] = []
+        for qb in qs["buckets"]:
+            nm = qb["name_en"]
+            pct_s = f"{qb['remaining_pct']:.2f}%" if qb["remaining_pct"] is not None else "—"
+            rst_s = f" ({qb['reset_in']})" if qb.get("reset_in") else ""
+            q_parts.append(f"{nm} {GREEN}{pct_s}{RESET} [{qb['start_local']}->{qb['reset_local']}]{rst_s}")
+        out.append(f"{DIM}Quota:{RESET} " + "  |  ".join(q_parts))
     out.append("")
 
     if view in ("overview", "all"):
-        out.append(f"{BOLD}{'滚动时间窗口 (对应 /usage 5h / 7d)' if zh else 'Rolling Windows (mirrors /usage 5h / 7d)'}{RESET}")
-        out.append(f"{'Window':<18} {'Sess':>4} {'Calls':>5} {'NewIn':>8} {'CacheRd':>9} {'Output':>8} {'Uncached':>9} {'Total':>9} {'Hit%':>6} {'TPS':>8} {'TTFT':>6}")
+        out.append(f"{BOLD}{'额度周期与滚动窗口 (Quota & Rolling Windows)' if zh else 'Quota & Rolling Windows'}{RESET}")
+        out.append(f"{'Window':<18} {'Sess':>4} {'Calls':>5} {'NewIn':>8} {'CacheRd':>9} {'Output':>8} {'Total':>9} {'Hit%':>6} {'~Cost':>7} {'TPS':>7} {'TTFT':>6}")
         out.append("-" * 102)
         for w in report["windows"]:
             lbl = w["label_en"]
             out.append(
                 f"{lbl:<18} {w['conversations']:>4} {w['calls']:>5} "
                 f"{fmt_num(w['input_tokens'], exact):>8} {fmt_num(w['cache_read_tokens'], exact):>9} "
-                f"{fmt_num(w['output_tokens'], exact):>8} {GREEN}{fmt_num(w['uncached_tokens'], exact):>9}{RESET} "
-                f"{fmt_num(w['total_tokens'], exact):>9} {w['cache_hit_pct']:>5.1f}% "
-                f"{MAGENTA}{fmt_tps(w['decode_tps'], unit=False):>8}{RESET} {fmt_sec(w['avg_ttft_s']):>6}"
+                f"{fmt_num(w['output_tokens'], exact):>8} {fmt_num(w['total_tokens'], exact):>9} "
+                f"{w['cache_hit_pct']:>5.1f}% {YELLOW}{('~' + common.fmt_usd(w['cost_usd'])):>7}{RESET} "
+                f"{MAGENTA}{fmt_tps(w['decode_tps'], unit=False):>7}{RESET} {fmt_sec(w['avg_ttft_s']):>6}"
             )
         out.append("")
 
@@ -1715,21 +1824,21 @@ def render_tui(report: Dict[str, Any], view: str, exact: bool = False, lang: str
             bar = make_bar(g["share_total_pct"], 16)
             out.append(
                 f"  {g['quota_group']:<20} {CYAN}{bar}{RESET} {g['share_total_pct']:>5.1f}%  "
-                f"calls={g['calls']:<4} uncached={fmt_num(g['uncached_tokens'], exact):>8}  "
+                f"calls={g['calls']:<4} cost={YELLOW}~{common.fmt_usd(g['cost_usd']):<6}{RESET}  "
                 f"total={fmt_num(g['total_tokens'], exact):>9}  hit={g['cache_hit_pct']:>4.1f}%  tps={fmt_tps(g['decode_tps'])}"
             )
         out.append("")
 
     if view in ("overview", "models", "all") and report["models"]:
         out.append(f"{BOLD}{'按模型明细 (Models)' if zh else 'By Model'}{RESET}")
-        out.append(f"{'Model':<26} {'Calls':>5} {'NewIn':>8} {'CacheRd':>9} {'Output':>8} {'Total':>9} {'Hit%':>6} {'TPS':>8} {'TTFT':>6} {'Share':>6}")
+        out.append(f"{'Model':<26} {'Calls':>5} {'NewIn':>8} {'CacheRd':>9} {'Output':>8} {'Total':>9} {'~Cost':>7} {'TPS':>7} {'TTFT':>6} {'Share':>6}")
         out.append("-" * 102)
         for m in report["models"]:
             out.append(
                 f"{m['display_name'][:26]:<26} {m['calls']:>5} "
                 f"{fmt_num(m['input_tokens'], exact):>8} {fmt_num(m['cache_read_tokens'], exact):>9} "
                 f"{fmt_num(m['output_tokens'], exact):>8} {fmt_num(m['total_tokens'], exact):>9} "
-                f"{m['cache_hit_pct']:>5.1f}% {MAGENTA}{fmt_tps(m['decode_tps'], unit=False):>8}{RESET} "
+                f"{YELLOW}{('~' + common.fmt_usd(m['cost_usd'])):>7}{RESET} {MAGENTA}{fmt_tps(m['decode_tps'], unit=False):>7}{RESET} "
                 f"{fmt_sec(m['p50_ttft_s']):>6} {m['share_total_pct']:>5.1f}%"
             )
         out.append("")
@@ -1763,7 +1872,7 @@ def render_tui(report: Dict[str, Any], view: str, exact: bool = False, lang: str
             )
         out.append("")
 
-    if view in ("hourly", "all") or (view == "overview" and report["range"] in ("5h", "24h", "today")):
+    if view in ("hourly", "all") or (view == "overview" and report["range"] in ("win", "5h", "24h", "today")):
         if report["hourly"]:
             out.append(f"{BOLD}{'按小时活跃 (Hourly)' if zh else 'Hourly Activity'}{RESET}")
             max_h = max((h["total_tokens"] for h in report["hourly"]), default=1) or 1
@@ -1771,7 +1880,7 @@ def render_tui(report: Dict[str, Any], view: str, exact: bool = False, lang: str
                 bar = make_bar(h["total_tokens"] / max_h * 100.0, 18)
                 out.append(
                     f"  {h['hour']}  {YELLOW}{bar}{RESET}  calls={h['calls']:<4} "
-                    f"uncached={fmt_num(h['uncached_tokens'], exact):>8}  total={fmt_num(h['total_tokens'], exact):>9}  tps={fmt_tps(h['decode_tps'])}"
+                    f"cost={YELLOW}~{common.fmt_usd(h['cost_usd']):<6}{RESET}  total={fmt_num(h['total_tokens'], exact):>9}  tps={fmt_tps(h['decode_tps'])}"
                 )
             out.append("")
 
@@ -1782,7 +1891,7 @@ def render_tui(report: Dict[str, Any], view: str, exact: bool = False, lang: str
             bar = make_bar(d["total_tokens"] / max_d * 100.0, 18)
             out.append(
                 f"  {d['date']}  {YELLOW}{bar}{RESET}  calls={d['calls']:<4} "
-                f"uncached={fmt_num(d['uncached_tokens'], exact):>8}  total={fmt_num(d['total_tokens'], exact):>9}  tps={fmt_tps(d['decode_tps'])}"
+                f"cost={YELLOW}~{common.fmt_usd(d['cost_usd']):<6}{RESET}  total={fmt_num(d['total_tokens'], exact):>9}  tps={fmt_tps(d['decode_tps'])}"
             )
         out.append("")
 
@@ -1793,7 +1902,7 @@ def render_tui(report: Dict[str, Any], view: str, exact: bool = False, lang: str
             title = sess["title"][:32]
             out.append(
                 f" {mark} [{sess['conversation_id'][:8]}] {title:<32}  "
-                f"calls={sess['calls']:<4} uncached={fmt_num(sess['uncached_tokens'], exact):>8}  "
+                f"calls={sess['calls']:<4} cost={YELLOW}~{common.fmt_usd(sess['cost_usd']):<6}{RESET}  "
                 f"total={fmt_num(sess['total_tokens'], exact):>9}  tps={fmt_tps(sess['decode_tps'])}"
             )
         out.append("")
@@ -1860,6 +1969,7 @@ def render_csv(all_rows: List[Dict[str, Any]], range_name: str, since_str: Optio
             "response_tokens",
             "uncached_tokens",
             "total_tokens",
+            "cost_usd",
             "ttft_ms",
             "decode_ms",
             "total_ms",
@@ -1902,6 +2012,7 @@ def render_csv(all_rows: List[Dict[str, Any]], range_name: str, since_str: Optio
                 r["response_tokens"],
                 in_tok + out_tok,
                 in_tok + cache_tok + out_tok,
+                round(common.step_cost_usd(r["model"], in_tok, cache_tok, out_tok, r["created_ts"]), 6),
                 r["ttft_ms"] if r["ttft_ms"] is not None else "",
                 dec_ms if dec_ms is not None else "",
                 tot_ms if tot_ms is not None else "",
@@ -1922,9 +2033,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--range",
         dest="time_range",
-        choices=["5h", "24h", "today", "7d", "30d", "all"],
+        choices=["win", "win7d", "5h", "24h", "today", "7d", "30d", "all"],
         default="all",
-        help="Time window for detailed sections (default: all).",
+        help="Time window for detailed sections: win (current 5h quota window), win7d (current weekly quota window), 5h, today, 24h, 7d, 30d, all (default: all).",
     )
     p.add_argument("--since", help="Custom start date (YYYY-MM-DD or ISO-8601)")
     p.add_argument("--until", help="Custom end date (YYYY-MM-DD or ISO-8601)")

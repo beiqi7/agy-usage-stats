@@ -2,16 +2,22 @@
 """Antigravity CLI zero-token two-line custom statusLine script for usage-stats.
 
 Line 1: Live decode TPS / TTFT + Official Quota remaining % & reset countdown + plan tier
-Line 2: Separate Input / Cache / Output tokens (5h & 7d) + per-model API-equivalent USD cost
+Line 2: Configurable 1-2 time windows (quota-aligned `win` / `win7d`, or `5h`, `today`,
+        `24h`, `7d`, `30d`, `all`) with separate Input / Cache / Output tokens & API USD cost
 
-Reads the live JSON session state piped to stdin by `agy` (official `statusLine`
-contract), combines it with fast cached/incremental metrics from the local
-`usage.db` SQLite archive, and snapshots official `quota` / `plan_tier` / `cost`
-locally. Always exits 0 with < 50ms warm latency.
+Window selection precedence:
+  1. CLI flags: `--windows win,24h` (or `-w win,30d`)
+  2. Environment variable: `USAGE_STATS_WINDOWS=win,24h`
+  3. Persistent config: `~/.gemini/config/plugin-data/usage-stats/config.json`
+     (modifiable at 0 tokens inside chat via `/usage-stats bar win 24h`)
+  4. Default: `["win", "win7d"]` (aligned to official 5h & weekly quota reset cycles)
+
+Always exits 0 with < 50ms warm latency.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sqlite3
@@ -23,21 +29,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DATA_DIR = Path.home() / ".gemini" / "config" / "plugin-data" / "usage-stats"
-DB_PATH = (
-    Path(os.path.expanduser(os.environ.get("USAGE_STATS_DB", "").strip()))
-    if os.environ.get("USAGE_STATS_DB", "").strip()
-    else (DATA_DIR / "usage.db")
-)
-CACHE_PATH = DATA_DIR / "statusline_cache.json"
-QUOTA_SNAPSHOT_PATH = DATA_DIR / "quota_snapshot.json"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import common  # noqa: E402
+
+DB_PATH = common.default_db_path()
+CACHE_PATH = common.CACHE_PATH
+QUOTA_SNAPSHOT_PATH = common.QUOTA_SNAPSHOT_PATH
+CONFIG_PATH = common.CONFIG_PATH
 
 CACHE_TTL_SEC = 2.5
 QUOTA_MIN_WRITE_SEC = 15.0
-
-# Timestamps for scheduled introductory->standard pricing transitions (UTC)
-DEC_1_2026_UTC = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp()
-JAN_1_2027_UTC = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp()
 
 # ANSI colors (supported by Antigravity CLI statusLine)
 RESET = "\033[0m"
@@ -48,60 +51,6 @@ YELLOW = "\033[33m"
 RED = "\033[31m"
 MAGENTA = "\033[35m"
 BLUE = "\033[34m"
-
-
-def get_model_rates_usd_per_m(model_id: str, created_ts: float = 0.0, prompt_tokens: int = 0) -> Tuple[float, float, float]:
-    """Return (input_per_1m, cache_read_per_1m, output_per_1m) in USD.
-
-    Rates reflect published 2026 Developer API pricing (including thinking tokens in output):
-      - Gemini 4 Neon:        $3.00 / $0.15 / $15.00  (95% cache read discount)
-      - Gemini 4 Carbon:      $2.00 / $0.10 / $10.00  (intro through 2026-11-30; $4/$0.20/$20 from 2026-12-01)
-      - Gemini 4 Argon:       $2.00 / $0.10 / $10.00  (intro; $4/$0.20/$20 standard)
-      - Gemini 4 Hydrogen:    $1.50 / $0.075 / $7.50
-      - Gemini 3.8/3.6 Flash: $0.75 / $0.075 / $3.75  (intro through 2026-12-31; $1.50/$0.15/$7.50 from 2027-01-01)
-      - Gemini 3.5 Flash-Lite:$0.30 / $0.03 / $2.50
-      - Gemini 3.1 Pro:       $2.00 / $0.20 / $12.00  (>200K context: $4.00 / $0.40 / $18.00)
-      - Claude Opus 5.5:      $4.00 / $0.20 / $20.00
-      - Claude Sonnet 5.5:    $2.00 / $0.10 / $10.00
-      - GPT-OSS 120B:         $0.15 / $0.075 / $0.60
-    """
-    low = (model_id or "").lower()
-    ts = created_ts if created_ts > 0 else time.time()
-
-    if "neon" in low:
-        return (3.00, 0.15, 15.00)
-    if "carbon" in low or low == "gemini-pro-orchestrator":
-        if ts >= DEC_1_2026_UTC:
-            return (4.00, 0.20, 20.00)
-        return (2.00, 0.10, 10.00)
-    if "argon" in low:
-        if ts >= DEC_1_2026_UTC:
-            return (4.00, 0.20, 20.00)
-        return (2.00, 0.10, 10.00)
-    if "hydrogen" in low:
-        return (1.50, 0.075, 7.50)
-    if "flash-lite" in low:
-        return (0.30, 0.03, 2.50)
-    if "flash" in low or "checkpoint" in low:
-        if ts >= JAN_1_2027_UTC:
-            return (1.50, 0.15, 7.50)
-        return (0.75, 0.075, 3.75)
-    if "claude-opus" in low or "opus" in low:
-        return (4.00, 0.20, 20.00)
-    if "claude-sonnet" in low or "sonnet" in low:
-        return (2.00, 0.10, 10.00)
-    if "gpt-oss" in low:
-        return (0.15, 0.075, 0.60)
-    if "gemini" in low or "orchestrator" in low:
-        if prompt_tokens > 200_000:
-            return (4.00, 0.40, 18.00)
-        return (2.00, 0.20, 12.00)
-    return (2.00, 0.20, 12.00)
-
-
-def step_cost_usd(model_id: str, in_tok: int, cr_tok: int, out_tok: int, created_ts: float = 0.0) -> float:
-    pin, pcr, pout = get_model_rates_usd_per_m(model_id, created_ts, in_tok + cr_tok)
-    return (in_tok * pin + cr_tok * pcr + out_tok * pout) / 1_000_000.0
 
 
 def fmt_num(n: Optional[float]) -> str:
@@ -118,30 +67,6 @@ def fmt_num(n: Optional[float]) -> str:
     return str(int(round(v)))
 
 
-def fmt_usd(val: float) -> str:
-    if val >= 100.0:
-        return f"${val:.0f}"
-    if val >= 10.0:
-        return f"${val:.1f}"
-    return f"${val:.2f}"
-
-
-def fmt_duration(sec: Optional[float]) -> str:
-    if sec is None or sec <= 0:
-        return ""
-    s = int(sec)
-    days, rem = divmod(s, 86400)
-    hours, rem = divmod(rem, 3600)
-    mins, _ = divmod(rem, 60)
-    if days > 0:
-        return f"{days}d{hours:02d}h"
-    if hours > 0:
-        return f"{hours}h{mins:02d}m"
-    if mins > 0:
-        return f"{mins}m"
-    return f"{s}s"
-
-
 def is_buffered_flush(output_tokens: int, decode_ms: Optional[float]) -> bool:
     if not output_tokens or decode_ms is None or decode_ms <= 0:
         return True
@@ -149,7 +74,7 @@ def is_buffered_flush(output_tokens: int, decode_ms: Optional[float]) -> bool:
     return decode_ms < 500.0 and tps > 800.0
 
 
-def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+def _atomic_write_compact_json(path: Path, data: Dict[str, Any]) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(f".tmp.{os.getpid()}")
@@ -159,17 +84,44 @@ def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
         pass
 
 
-def load_json_safe(path: Path) -> Optional[Dict[str, Any]]:
-    try:
-        if not path.is_file():
-            return None
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+def resolve_effective_settings(cli_args: Optional[argparse.Namespace] = None) -> Dict[str, Any]:
+    cfg = common.load_config(CONFIG_PATH)
+
+    env_wins = os.environ.get("USAGE_STATS_WINDOWS", "").strip()
+    if env_wins:
+        parsed = common.parse_windows_spec(env_wins)
+        if parsed:
+            cfg["statusline_windows"] = parsed
+
+    if cli_args is not None:
+        if getattr(cli_args, "windows", None):
+            parsed = common.parse_windows_spec(str(cli_args.windows))
+            if parsed:
+                cfg["statusline_windows"] = parsed
+        if getattr(cli_args, "show_cost", None) is not None:
+            cfg["show_cost"] = bool(cli_args.show_cost)
+        if getattr(cli_args, "show_cache", None) is not None:
+            cfg["show_cache"] = bool(cli_args.show_cache)
+
+    return cfg
 
 
-def compute_conv_sig(transcript_raw: str, cid: str) -> str:
-    parts: List[str] = []
+def compute_conv_sig(
+    transcript_raw: str,
+    cid: str,
+    windows: List[str],
+    win_bounds: List[Tuple[str, Optional[float], bool]],
+    show_cost: bool,
+    show_cache: bool,
+) -> str:
+    parts: List[str] = [
+        "w:" + ",".join(windows),
+        f"c:{int(show_cost)}{int(show_cache)}",
+    ]
+    for k, st, aligned in win_bounds:
+        if k in ("win", "win7d"):
+            bucket_min = int((st or 0.0) // 60)
+            parts.append(f"{k}:{int(aligned)}:{bucket_min}")
     if transcript_raw:
         tpath = Path(os.path.expanduser(transcript_raw))
         candidates = [tpath]
@@ -185,11 +137,12 @@ def compute_conv_sig(transcript_raw: str, cid: str) -> str:
                 parts.append(f"{st.st_size}:{st.st_mtime_ns}")
             except OSError:
                 parts.append("0:0")
-    try:
-        st_db = DB_PATH.stat()
-        parts.append(f"db:{st_db.st_size}:{st_db.st_mtime_ns}")
-    except OSError:
-        parts.append("db:0:0")
+    for tag, p in (("db", DB_PATH), ("cfg", CONFIG_PATH)):
+        try:
+            st = p.stat()
+            parts.append(f"{tag}:{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            parts.append(f"{tag}:0:0")
     return "|".join(parts)
 
 
@@ -200,8 +153,6 @@ def sync_current_conversation(transcript_raw: str, cid: str, workspace: str) -> 
     if not tpath.is_file():
         return
     try:
-        if str(SCRIPT_DIR) not in sys.path:
-            sys.path.insert(0, str(SCRIPT_DIR))
         import usage_stats  # noqa: E402
 
         surface = usage_stats.infer_surface_from_path(tpath)
@@ -224,120 +175,156 @@ def sync_current_conversation(transcript_raw: str, cid: str, workspace: str) -> 
         pass
 
 
-def query_db_metrics(now_ts: float, cid: str) -> Dict[str, Any]:
-    """Fast indexed read-only query of 5h/7d separate token totals, API USD cost, and TPS/TTFT."""
-    metrics: Dict[str, Any] = {
-        "calls_5h": 0,
-        "in_5h": 0,
-        "cache_5h": 0,
-        "out_5h": 0,
-        "hit_5h": 0.0,
-        "cost_5h": 0.0,
-        "tps_5h": None,
-        "ttft_5h": None,
-        "in_7d": 0,
-        "cache_7d": 0,
-        "out_7d": 0,
-        "cost_7d": 0.0,
+def _empty_win_metrics(key: str, aligned: bool) -> Dict[str, Any]:
+    if key == "win" and not aligned:
+        label = "5h"
+    elif key == "win7d" and not aligned:
+        label = "7d"
+    else:
+        label = common.WINDOW_SHORT_LABELS.get(key, key)
+    return {
+        "key": key,
+        "label": label,
+        "aligned": aligned,
+        "calls": 0,
+        "in_tok": 0,
+        "cache_tok": 0,
+        "out_tok": 0,
+        "hit_pct": 0.0,
+        "cost_usd": 0.0,
+        "tps": None,
+        "ttft": None,
+    }
+
+
+def query_db_metrics(
+    now_ts: float,
+    cid: str,
+    win_bounds: List[Tuple[str, Optional[float], bool]],
+) -> Dict[str, Any]:
+    """Single-pass read-only SQLite query for all configured windows + latest call TPS/TTFT."""
+    windows_out: List[Dict[str, Any]] = [_empty_win_metrics(k, aligned) for k, _, aligned in win_bounds]
+    result: Dict[str, Any] = {
+        "windows": windows_out,
         "last_tps": None,
         "last_ttft": None,
     }
-    if not DB_PATH.is_file():
-        return metrics
+    if not DB_PATH.is_file() or not win_bounds:
+        return result
 
-    cut_5h = now_ts - 5 * 3600
-    cut_7d = now_ts - 7 * 86400
+    has_all = any(st is None for _, st, _ in win_bounds)
+    min_start: Optional[float] = None if has_all else min(float(st) for _, st, _ in win_bounds if st is not None)
+    # Also ensure we look back at least 5h for `last_tps` / `last_ttft`
+    lookback_min = now_ts - 5 * 3600
+    query_start = None if min_start is None else min(min_start, lookback_min)
 
     try:
         uri = f"file:{urllib.parse.quote(str(DB_PATH))}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=0.35)
         try:
-            rows7 = conn.execute(
-                """
-                SELECT created_ts, conversation_id, model,
-                       input_tokens, cache_read_tokens, output_tokens,
-                       ttft_ms, decode_ms
-                FROM usage_steps
-                WHERE created_ts >= ?
-                  AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0)
-                ORDER BY created_ts DESC
-                """,
-                (cut_7d,),
-            ).fetchall()
+            if query_start is None:
+                rows = conn.execute(
+                    """
+                    SELECT created_ts, conversation_id, model,
+                           input_tokens, cache_read_tokens, output_tokens,
+                           ttft_ms, decode_ms
+                    FROM usage_steps
+                    WHERE (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0)
+                    ORDER BY created_ts DESC
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT created_ts, conversation_id, model,
+                           input_tokens, cache_read_tokens, output_tokens,
+                           ttft_ms, decode_ms
+                    FROM usage_steps
+                    WHERE created_ts >= ?
+                      AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0)
+                    ORDER BY created_ts DESC
+                    """,
+                    (query_start,),
+                ).fetchall()
 
-            in5 = cr5 = out5 = calls5 = 0
-            in7 = cr7 = out7 = 0
-            cost5 = cost7 = 0.0
-            dec_out_sum = 0
-            dec_ms_sum = 0.0
-            ttft_vals: List[float] = []
+            n_win = len(win_bounds)
+            acc_in = [0] * n_win
+            acc_cr = [0] * n_win
+            acc_out = [0] * n_win
+            acc_calls = [0] * n_win
+            acc_cost = [0.0] * n_win
+            acc_dec_out = [0] * n_win
+            acc_dec_ms = [0.0] * n_win
+            acc_ttft_sum = [0.0] * n_win
+            acc_ttft_cnt = [0] * n_win
+
             last_tps_any: Optional[float] = None
             last_ttft_any: Optional[float] = None
             last_tps_cur: Optional[float] = None
             last_ttft_cur: Optional[float] = None
 
-            for r_ts, r_cid, r_model, r_in, r_cr, r_out, r_ttft, r_dec in rows7:
+            for r_ts, r_cid, r_model, r_in, r_cr, r_out, r_ttft, r_dec in rows:
                 r_ts_f = float(r_ts or 0.0)
                 r_in = int(r_in or 0)
                 r_cr = int(r_cr or 0)
                 r_out = int(r_out or 0)
-                c_usd = step_cost_usd(str(r_model or ""), r_in, r_cr, r_out, r_ts_f)
+                c_usd = common.step_cost_usd(str(r_model or ""), r_in, r_cr, r_out, r_ts_f)
 
-                in7 += r_in
-                cr7 += r_cr
-                out7 += r_out
-                cost7 += c_usd
+                valid_ttft = r_ttft is not None and float(r_ttft) >= 0.0
+                valid_dec = r_out > 0 and r_dec is not None and not is_buffered_flush(r_out, float(r_dec))
 
-                if r_ts_f >= cut_5h:
-                    calls5 += 1
-                    in5 += r_in
-                    cr5 += r_cr
-                    out5 += r_out
-                    cost5 += c_usd
+                if valid_ttft:
+                    if last_ttft_any is None:
+                        last_ttft_any = float(r_ttft) / 1000.0
+                    if cid and r_cid == cid and last_ttft_cur is None:
+                        last_ttft_cur = float(r_ttft) / 1000.0
 
-                    if r_ttft is not None and r_ttft >= 0:
-                        ttft_vals.append(float(r_ttft))
-                        if last_ttft_any is None:
-                            last_ttft_any = float(r_ttft) / 1000.0
-                        if cid and r_cid == cid and last_ttft_cur is None:
-                            last_ttft_cur = float(r_ttft) / 1000.0
+                if valid_dec:
+                    call_tps = r_out / (float(r_dec) / 1000.0)
+                    if last_tps_any is None:
+                        last_tps_any = call_tps
+                    if cid and r_cid == cid and last_tps_cur is None:
+                        last_tps_cur = call_tps
 
-                    if r_out > 0 and r_dec is not None and not is_buffered_flush(r_out, float(r_dec)):
-                        dec_out_sum += r_out
-                        dec_ms_sum += float(r_dec)
-                        call_tps = r_out / (float(r_dec) / 1000.0)
-                        if last_tps_any is None:
-                            last_tps_any = call_tps
-                        if cid and r_cid == cid and last_tps_cur is None:
-                            last_tps_cur = call_tps
+                for idx, (_, st_ts, _) in enumerate(win_bounds):
+                    if st_ts is not None and r_ts_f < st_ts:
+                        continue
+                    acc_calls[idx] += 1
+                    acc_in[idx] += r_in
+                    acc_cr[idx] += r_cr
+                    acc_out[idx] += r_out
+                    acc_cost[idx] += c_usd
+                    if valid_ttft:
+                        acc_ttft_sum[idx] += float(r_ttft)
+                        acc_ttft_cnt[idx] += 1
+                    if valid_dec:
+                        acc_dec_out[idx] += r_out
+                        acc_dec_ms[idx] += float(r_dec)
 
-            metrics["calls_5h"] = calls5
-            metrics["in_5h"] = in5
-            metrics["cache_5h"] = cr5
-            metrics["out_5h"] = out5
-            metrics["cost_5h"] = round(cost5, 4)
-            denom5 = in5 + cr5
-            metrics["hit_5h"] = round((cr5 / denom5) * 100.0, 1) if denom5 > 0 else 0.0
-            if dec_ms_sum > 0 and dec_out_sum > 0:
-                metrics["tps_5h"] = round(dec_out_sum / (dec_ms_sum / 1000.0), 1)
-            if ttft_vals:
-                metrics["ttft_5h"] = round((sum(ttft_vals) / len(ttft_vals)) / 1000.0, 2)
-
-            metrics["in_7d"] = in7
-            metrics["cache_7d"] = cr7
-            metrics["out_7d"] = out7
-            metrics["cost_7d"] = round(cost7, 4)
+            for idx in range(n_win):
+                wm = windows_out[idx]
+                wm["calls"] = acc_calls[idx]
+                wm["in_tok"] = acc_in[idx]
+                wm["cache_tok"] = acc_cr[idx]
+                wm["out_tok"] = acc_out[idx]
+                wm["cost_usd"] = round(acc_cost[idx], 4)
+                denom = acc_in[idx] + acc_cr[idx]
+                wm["hit_pct"] = round((acc_cr[idx] / denom) * 100.0, 1) if denom > 0 else 0.0
+                if acc_dec_ms[idx] > 0 and acc_dec_out[idx] > 0:
+                    wm["tps"] = round(acc_dec_out[idx] / (acc_dec_ms[idx] / 1000.0), 1)
+                if acc_ttft_cnt[idx] > 0:
+                    wm["ttft"] = round((acc_ttft_sum[idx] / acc_ttft_cnt[idx]) / 1000.0, 2)
 
             last_tps = last_tps_cur if last_tps_cur is not None else last_tps_any
             last_ttft = last_ttft_cur if last_ttft_cur is not None else last_ttft_any
-            metrics["last_tps"] = round(last_tps, 1) if last_tps is not None else None
-            metrics["last_ttft"] = round(last_ttft, 2) if last_ttft is not None else None
+            result["last_tps"] = round(last_tps, 1) if last_tps is not None else None
+            result["last_ttft"] = round(last_ttft, 2) if last_ttft is not None else None
         finally:
             conn.close()
     except Exception:
         pass
 
-    return metrics
+    return result
 
 
 def maybe_snapshot_quota(payload: Dict[str, Any], now_ts: float) -> None:
@@ -348,13 +335,12 @@ def maybe_snapshot_quota(payload: Dict[str, Any], now_ts: float) -> None:
     if not quota and not plan_tier and not cost:
         return
 
-    prev = load_json_safe(QUOTA_SNAPSHOT_PATH) or {}
+    prev = common.load_json_safe(QUOTA_SNAPSHOT_PATH) or {}
     prev_ts = float(prev.get("updated_ts") or 0.0)
     prev_quota = prev.get("quota")
     prev_cost = prev.get("cost")
     prev_tier = prev.get("plan_tier")
 
-    # Normalize quota for change detection (ignore ticking reset_time on 100%-unused buckets)
     def quota_sig(q: Any) -> Any:
         if not isinstance(q, dict):
             return q
@@ -400,10 +386,15 @@ def maybe_snapshot_quota(payload: Dict[str, Any], now_ts: float) -> None:
         "cost": cost,
         "history": history,
     }
-    atomic_write_json(QUOTA_SNAPSHOT_PATH, snap)
+    _atomic_write_compact_json(QUOTA_SNAPSHOT_PATH, snap)
 
 
-def get_cached_metrics(payload: Dict[str, Any], now_ts: float) -> Dict[str, Any]:
+def get_cached_metrics(
+    payload: Dict[str, Any],
+    now_ts: float,
+    settings: Dict[str, Any],
+    quota_windows: Dict[str, Any],
+) -> Dict[str, Any]:
     cid = str(payload.get("conversation_id") or payload.get("session_id") or "")
     transcript_raw = str(payload.get("transcript_path") or "")
     ws_obj = payload.get("workspace")
@@ -413,9 +404,18 @@ def get_cached_metrics(payload: Dict[str, Any], now_ts: float) -> Dict[str, Any]
         else str(payload.get("cwd") or "")
     )
 
-    sig = compute_conv_sig(transcript_raw, cid)
-    cached = load_json_safe(CACHE_PATH)
-    if cached and isinstance(cached.get("metrics"), dict) and "cost_5h" in cached["metrics"]:
+    windows: List[str] = list(settings.get("statusline_windows") or common.DEFAULT_STATUSLINE_WINDOWS)
+    win_bounds: List[Tuple[str, Optional[float], bool]] = []
+    for k in windows:
+        st, aligned = common.compute_window_start_ts(k, now_ts, quota_windows)
+        win_bounds.append((k, st, aligned))
+
+    show_cost = bool(settings.get("show_cost", True))
+    show_cache = bool(settings.get("show_cache", True))
+    sig = compute_conv_sig(transcript_raw, cid, windows, win_bounds, show_cost, show_cache)
+
+    cached = common.load_json_safe(CACHE_PATH)
+    if cached and isinstance(cached.get("metrics"), dict) and isinstance(cached["metrics"].get("windows"), list):
         age = now_ts - float(cached.get("ts") or 0.0)
         if age < CACHE_TTL_SEC and cached.get("sig") == sig and cached.get("cid") == cid:
             return cached["metrics"]
@@ -423,10 +423,10 @@ def get_cached_metrics(payload: Dict[str, Any], now_ts: float) -> Dict[str, Any]
     prev_sig = str(cached.get("sig") or "") if cached else ""
     if transcript_raw and cid and sig != prev_sig:
         sync_current_conversation(transcript_raw, cid, workspace)
-        sig = compute_conv_sig(transcript_raw, cid)
+        sig = compute_conv_sig(transcript_raw, cid, windows, win_bounds, show_cost, show_cache)
 
-    metrics = query_db_metrics(now_ts, cid)
-    atomic_write_json(CACHE_PATH, {"ts": now_ts, "sig": sig, "cid": cid, "metrics": metrics})
+    metrics = query_db_metrics(now_ts, cid, win_bounds)
+    _atomic_write_compact_json(CACHE_PATH, {"ts": now_ts, "sig": sig, "cid": cid, "metrics": metrics})
     return metrics
 
 
@@ -468,7 +468,6 @@ def format_quota_segment(quota: Any, model_id: str, wide: bool, narrow: bool) ->
     if not active_items:
         return ""
 
-    # Match the active model's quota group when multiple groups exist
     mlow = (model_id or "").lower()
     if len(active_items) > 2:
         if "claude" in mlow or "gpt" in mlow:
@@ -501,7 +500,7 @@ def format_quota_segment(quota: Any, model_id: str, wide: bool, narrow: bool) ->
             item = f"{DIM}{lbl}{RESET} {GREEN}{amt}{RESET}"
 
         if not narrow and (wide or idx == 0):
-            rst = fmt_duration(v.get("reset_in_seconds"))
+            rst = common.fmt_duration_short(v.get("reset_in_seconds"))
             if rst:
                 item += f" {DIM}({rst}){RESET}"
         parts.append(item)
@@ -533,7 +532,77 @@ def color_tps(tps: float) -> str:
     return f"{col}{tps:.1f}{RESET}"
 
 
-def render_lines(payload: Dict[str, Any], m: Dict[str, Any]) -> str:
+def _fmt_window_segment(
+    w: Dict[str, Any],
+    is_primary: bool,
+    wide: bool,
+    narrow: bool,
+    show_cost: bool,
+    show_cache: bool,
+    use_color: bool = True,
+) -> str:
+    R = RESET if use_color else ""
+    D = DIM if use_color else ""
+    C = CYAN if use_color else ""
+    G = GREEN if use_color else ""
+    Y = YELLOW if use_color else ""
+
+    lbl = str(w.get("label") or w.get("key") or "")
+    in_t = int(w.get("in_tok") or 0)
+    cr_t = int(w.get("cache_tok") or 0)
+    out_t = int(w.get("out_tok") or 0)
+    hit = float(w.get("hit_pct") or 0.0)
+    cost = float(w.get("cost_usd") or 0.0)
+    cost_s = f" {Y}~{common.fmt_usd(cost)}{R}" if show_cost else ""
+
+    if wide:
+        if is_primary:
+            cache_s = f" {D}· Cache{R} {D}{fmt_num(cr_t)}({hit:.0f}%){R}" if show_cache else ""
+            return (
+                f"{D}{lbl}{R} "
+                f"{D}In{R} {C}{fmt_num(in_t)}{R}"
+                f"{cache_s} "
+                f"{D}· Out{R} {G}{fmt_num(out_t)}{R}"
+                f"{cost_s}"
+            )
+        return (
+            f"{D}{lbl}{R} "
+            f"{D}In{R} {C}{fmt_num(in_t)}{R} "
+            f"{D}· Out{R} {G}{fmt_num(out_t)}{R}"
+            f"{cost_s}"
+        )
+
+    if not narrow:
+        if is_primary:
+            cache_s = f" {D}· Cr{R} {D}{fmt_num(cr_t)}{R}" if show_cache else ""
+            return (
+                f"{D}{lbl}{R} "
+                f"{D}In{R} {C}{fmt_num(in_t)}{R}"
+                f"{cache_s} "
+                f"{D}· Out{R} {G}{fmt_num(out_t)}{R}"
+                f"{cost_s}"
+            )
+        return (
+            f"{D}{lbl}{R} "
+            f"{D}In{R} {C}{fmt_num(in_t)}{R} "
+            f"{D}· Out{R} {G}{fmt_num(out_t)}{R}"
+            f"{cost_s}"
+        )
+
+    # Narrow terminal
+    if is_primary:
+        return f"{D}{lbl}{R} {C}In {fmt_num(in_t)}{R} {G}Out {fmt_num(out_t)}{R}{cost_s}"
+    if show_cost:
+        return f"{D}{lbl}{R}{cost_s}"
+    return f"{D}{lbl}{R} {C}{fmt_num(in_t)}{R}/{G}{fmt_num(out_t)}{R}"
+
+
+def render_lines(
+    payload: Dict[str, Any],
+    metrics: Dict[str, Any],
+    settings: Dict[str, Any],
+    use_color: bool = True,
+) -> str:
     width = int(payload.get("terminal_width") or 110)
     wide = width >= 102
     narrow = width < 80
@@ -541,102 +610,132 @@ def render_lines(payload: Dict[str, Any], m: Dict[str, Any]) -> str:
     model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else {}
     model_id = str(model_obj.get("id") or model_obj.get("display_name") or "")
 
-    sep = f" {DIM}│{RESET} "
+    R = RESET if use_color else ""
+    D = DIM if use_color else ""
+    M = MAGENTA if use_color else ""
+    B = BLUE if use_color else ""
+    sep = f" {D}│{R} "
+
+    win_list: List[Dict[str, Any]] = list(metrics.get("windows") or [])
+    primary = win_list[0] if win_list else None
+    secondary = win_list[1] if len(win_list) > 1 else None
 
     # ---------------- Line 1: TPS / TTFT + Official Quota + Tier ----------------
     line1: List[str] = []
 
-    tps_5h = m.get("tps_5h")
-    last_tps = m.get("last_tps")
-    last_ttft = m.get("last_ttft")
-    ttft_5h = m.get("ttft_5h")
-    if tps_5h is not None or last_tps is not None:
-        primary_tps = last_tps if last_tps is not None else tps_5h
-        tps_part = f"{MAGENTA}⚡{RESET} {color_tps(float(primary_tps))} {DIM}t/s{RESET}"
-        if wide and last_tps is not None and tps_5h is not None:
-            tps_part += f" {DIM}(5h {tps_5h:.1f}"
+    p_tps = primary.get("tps") if primary else None
+    p_ttft = primary.get("ttft") if primary else None
+    p_lbl = str(primary.get("label") or "") if primary else ""
+    last_tps = metrics.get("last_tps")
+    last_ttft = metrics.get("last_ttft")
+
+    if p_tps is not None or last_tps is not None:
+        head_tps = last_tps if last_tps is not None else p_tps
+        tps_val_s = color_tps(float(head_tps)) if use_color else f"{float(head_tps):.1f}"
+        tps_part = f"{M}⚡{R} {tps_val_s} {D}t/s{R}"
+        if wide and last_tps is not None and p_tps is not None:
+            tps_part += f" {D}({p_lbl} {p_tps:.1f}"
             if last_ttft is not None:
                 tps_part += f" · TTFT {last_ttft:.1f}s"
-            tps_part += f"){RESET}"
-        elif not narrow and (last_ttft is not None or ttft_5h is not None):
-            t_show = last_ttft if last_ttft is not None else ttft_5h
-            tps_part += f" {DIM}(TTFT {t_show:.1f}s){RESET}"
+            tps_part += f"){R}"
+        elif not narrow and (last_ttft is not None or p_ttft is not None):
+            t_show = last_ttft if last_ttft is not None else p_ttft
+            tps_part += f" {D}(TTFT {t_show:.1f}s){R}"
         line1.append(tps_part)
 
-    q_seg = format_quota_segment(payload.get("quota"), model_id, wide=wide, narrow=narrow)
+    if use_color:
+        q_seg = format_quota_segment(payload.get("quota"), model_id, wide=wide, narrow=narrow)
+    else:
+        q_seg = _strip_ansi(format_quota_segment(payload.get("quota"), model_id, wide=wide, narrow=narrow))
     if q_seg:
         line1.append(q_seg)
 
     tier_short = shorten_tier(payload.get("plan_tier"))
     if tier_short and not narrow:
-        line1.append(f"{BLUE}[{tier_short}]{RESET}")
+        line1.append(f"{B}[{tier_short}]{R}")
 
-    # ---------------- Line 2: Separate In / Cache / Out Tokens + API USD Cost ----------------
+    # ---------------- Line 2: Configurable Window(s) Tokens + API USD Cost ----------------
     line2: List[str] = []
+    show_cost = bool(settings.get("show_cost", True))
+    show_cache = bool(settings.get("show_cache", True))
 
-    in5 = int(m.get("in_5h") or 0)
-    cr5 = int(m.get("cache_5h") or 0)
-    out5 = int(m.get("out_5h") or 0)
-    hit5 = float(m.get("hit_5h") or 0.0)
-    cost5 = float(m.get("cost_5h") or 0.0)
-
-    in7 = int(m.get("in_7d") or 0)
-    cr7 = int(m.get("cache_7d") or 0)
-    out7 = int(m.get("out_7d") or 0)
-    cost7 = float(m.get("cost_7d") or 0.0)
-
-    if wide:
-        seg5 = (
-            f"{DIM}Tok 5h{RESET} "
-            f"{DIM}In{RESET} {CYAN}{fmt_num(in5)}{RESET} "
-            f"{DIM}· Cache{RESET} {DIM}{fmt_num(cr5)}({hit5:.0f}%){RESET} "
-            f"{DIM}· Out{RESET} {GREEN}{fmt_num(out5)}{RESET} "
-            f"{YELLOW}~{fmt_usd(cost5)}{RESET}"
-        )
-        line2.append(seg5)
-        if in7 != in5 or out7 != out5 or cr7 != cr5:
-            seg7 = (
-                f"{DIM}7d{RESET} "
-                f"{DIM}In{RESET} {CYAN}{fmt_num(in7)}{RESET} "
-                f"{DIM}· Out{RESET} {GREEN}{fmt_num(out7)}{RESET} "
-                f"{YELLOW}~{fmt_usd(cost7)}{RESET}"
+    if primary is not None:
+        line2.append(
+            _fmt_window_segment(
+                primary,
+                is_primary=True,
+                wide=wide,
+                narrow=narrow,
+                show_cost=show_cost,
+                show_cache=show_cache,
+                use_color=use_color,
             )
-            line2.append(seg7)
-    elif not narrow:
-        seg5 = (
-            f"{DIM}5h{RESET} "
-            f"{DIM}In{RESET} {CYAN}{fmt_num(in5)}{RESET} "
-            f"{DIM}· Cr{RESET} {DIM}{fmt_num(cr5)}{RESET} "
-            f"{DIM}· Out{RESET} {GREEN}{fmt_num(out5)}{RESET} "
-            f"{YELLOW}~{fmt_usd(cost5)}{RESET}"
         )
-        line2.append(seg5)
-        if in7 != in5 or out7 != out5:
-            seg7 = (
-                f"{DIM}7d{RESET} "
-                f"{DIM}In{RESET} {CYAN}{fmt_num(in7)}{RESET} "
-                f"{DIM}· Out{RESET} {GREEN}{fmt_num(out7)}{RESET} "
-                f"{YELLOW}~{fmt_usd(cost7)}{RESET}"
+    if secondary is not None:
+        line2.append(
+            _fmt_window_segment(
+                secondary,
+                is_primary=False,
+                wide=wide,
+                narrow=narrow,
+                show_cost=show_cost,
+                show_cache=show_cache,
+                use_color=use_color,
             )
-            line2.append(seg7)
-    else:
-        seg5 = (
-            f"{DIM}5h{RESET} {CYAN}In {fmt_num(in5)}{RESET} "
-            f"{GREEN}Out {fmt_num(out5)}{RESET} {YELLOW}~{fmt_usd(cost5)}{RESET}"
         )
-        line2.append(seg5)
-        if in7 != in5 or out7 != out5:
-            line2.append(f"{DIM}7d{RESET} {YELLOW}~{fmt_usd(cost7)}{RESET}")
 
     out_lines: List[str] = []
     if line1:
         out_lines.append(sep.join(line1))
     if line2:
         out_lines.append(sep.join(line2))
-    return "\n".join(out_lines) if out_lines else f"{DIM}usage-stats ready{RESET}"
+    return "\n".join(out_lines) if out_lines else f"{D}usage-stats ready{R}"
 
 
-def main() -> int:
+def _strip_ansi(text: str) -> str:
+    import re
+
+    return re.sub(r"\033\[[0-9;]*m", "", text)
+
+
+def render_plain_preview(settings: Optional[Dict[str, Any]] = None, width: int = 110) -> str:
+    """Render a plain-text (ANSI-stripped) preview using latest local snapshot + DB."""
+    cfg = settings if settings is not None else common.load_config(CONFIG_PATH)
+    now_ts = time.time()
+    snap = common.load_json_safe(QUOTA_SNAPSHOT_PATH) or {}
+    payload: Dict[str, Any] = {
+        "terminal_width": width,
+        "quota": snap.get("quota"),
+        "plan_tier": snap.get("plan_tier"),
+        "model": snap.get("model"),
+    }
+    model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else {}
+    model_id = str(model_obj.get("id") or model_obj.get("display_name") or "")
+    qw = common.resolve_quota_windows(
+        quota=payload.get("quota") if isinstance(payload.get("quota"), dict) else None,
+        model_id=model_id,
+        now_ts=now_ts,
+        snap_ts=float(snap.get("updated_ts") or 0.0) or None,
+    )
+    windows = list(cfg.get("statusline_windows") or common.DEFAULT_STATUSLINE_WINDOWS)
+    win_bounds = [(k, *common.compute_window_start_ts(k, now_ts, qw)) for k in windows]
+    metrics = query_db_metrics(now_ts, "", win_bounds)
+    return render_lines(payload, metrics, cfg, use_color=False)
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("-w", "--windows", default=None)
+    p.add_argument("--cost", dest="show_cost", action="store_true", default=None)
+    p.add_argument("--no-cost", dest="show_cost", action="store_false")
+    p.add_argument("--cache", dest="show_cache", action="store_true", default=None)
+    p.add_argument("--no-cache", dest="show_cache", action="store_false")
+    args, _ = p.parse_known_args(argv)
+    return args
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    cli_args = parse_args(argv)
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
@@ -648,8 +747,18 @@ def main() -> int:
     try:
         now_ts = time.time()
         maybe_snapshot_quota(payload, now_ts)
-        metrics = get_cached_metrics(payload, now_ts)
-        text = render_lines(payload, metrics)
+        settings = resolve_effective_settings(cli_args)
+        model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else {}
+        model_id = str(model_obj.get("id") or model_obj.get("display_name") or "")
+        live_quota = payload.get("quota") if isinstance(payload.get("quota"), dict) else None
+        qw = common.resolve_quota_windows(
+            quota=live_quota,
+            model_id=model_id,
+            now_ts=now_ts,
+            snap_ts=now_ts if live_quota else None,
+        )
+        metrics = get_cached_metrics(payload, now_ts, settings, qw)
+        text = render_lines(payload, metrics, settings, use_color=True)
         sys.stdout.write(text + "\n")
     except Exception:
         sys.stdout.write(f"{DIM}usage-stats{RESET}\n")
